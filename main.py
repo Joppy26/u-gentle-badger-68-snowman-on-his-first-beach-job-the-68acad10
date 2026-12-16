@@ -1,516 +1,495 @@
 #!/usr/bin/env python3
-"""Snowman on his first beach job: a melting ice cream seller.
+"""A snowman on his first day as a beach ice-cream seller.
 
-Pure standard library. Draws at 2x and downsamples for smooth edges,
-then writes a 1024x1024 PNG with a hand-rolled encoder.
+Original deterministic picture program, standard library only.
+The scene is drawn on a 2x supersampled RGB buffer with hand-written
+raster helpers, box-downsampled to 1024x1024, and written as a PNG
+with zlib + struct. No randomness except a fixed seed for sand
+speckles, so every run produces byte-identical output.
+
+Design notes: the joke has to read at thumbnail size, so the snowman
+is huge and central, white against saturated summer colour. The
+"bravely not melting" story is told by the grin and thumbs-up arm
+fighting against the drooping carrot nose, sweat drops, drips and
+the puddle he is standing in. He holds a cone out toward a crab
+customer so the job reads instantly.
 """
+
 import math
 import os
+import random
 import struct
 import zlib
 
-S = 2                 # supersample factor
-W = 1024 * S
-H = 1024 * S
-buf = bytearray(W * H * 3)
-
-# palette
-INK = (35, 58, 74)
-WHITE = (255, 253, 248)
-SNOW_SH = (186, 220, 240)
-RED = (232, 69, 69)
-RED_D = (190, 45, 55)
-TEAL = (24, 158, 168)
-TEAL_D = (16, 112, 128)
-CREAM = (255, 244, 214)
-BROWN = (122, 78, 45)
-BROWN_D = (86, 52, 30)
-ORANGE = (245, 128, 32)
-PINK = (255, 150, 165)
-YELLOW = (255, 205, 55)
+SIZE = 1024          # final picture is SIZE x SIZE
+SS = 2               # supersample factor for smooth edges
+W = SIZE * SS
+H = SIZE * SS
 
 
 def lerp(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
-def span(y, x1, x2, col, alpha=255):
-    if y < 0 or y >= H:
-        return
-    x1 = max(0, int(x1)); x2 = min(W - 1, int(x2))
-    if x2 < x1:
-        return
-    base = (y * W + x1) * 3
-    n = x2 - x1 + 1
-    if alpha >= 255:
-        buf[base:base + n * 3] = bytes(col) * n
-    else:
-        a = alpha / 255.0
-        ia = 1.0 - a
-        r, g, b = col
-        for i in range(base, base + n * 3, 3):
-            buf[i] = int(buf[i] * ia + r * a)
-            buf[i + 1] = int(buf[i + 1] * ia + g * a)
-            buf[i + 2] = int(buf[i + 2] * ia + b * a)
+class Canvas:
+    """RGB pixel buffer; all drawing coords are in 1024-space."""
+
+    def __init__(self):
+        self.buf = bytearray(W * H * 3)
+
+    def _span(self, y, x0, x1, color, alpha):
+        """Fill one scaled row segment [x0, x1) at scaled row y."""
+        if y < 0 or y >= H:
+            return
+        x0 = max(0, x0)
+        x1 = min(W, x1)
+        if x1 <= x0:
+            return
+        base = (y * W + x0) * 3
+        n = x1 - x0
+        if alpha >= 1.0:
+            self.buf[base:base + n * 3] = bytes(color) * n
+        else:
+            inv = 1.0 - alpha
+            r, g, b = color
+            buf = self.buf
+            for i in range(base, base + n * 3, 3):
+                buf[i] = round(r * alpha + buf[i] * inv)
+                buf[i + 1] = round(g * alpha + buf[i + 1] * inv)
+                buf[i + 2] = round(b * alpha + buf[i + 2] * inv)
+
+    def rect(self, x, y, w, h, color, alpha=1.0):
+        x0, x1 = round(x * SS), round((x + w) * SS)
+        for yy in range(round(y * SS), round((y + h) * SS)):
+            self._span(yy, x0, x1, color, alpha)
+
+    def ellipse(self, cx, cy, rx, ry, color, alpha=1.0):
+        # Row-wise fill: each row's half-width comes from the ellipse eq.
+        y0, y1 = round((cy - ry) * SS), round((cy + ry) * SS)
+        for yy in range(y0, y1):
+            t = ((yy + 0.5) / SS - cy) / ry
+            if abs(t) >= 1.0:
+                continue
+            dx = rx * math.sqrt(1.0 - t * t)
+            self._span(yy, round((cx - dx) * SS), round((cx + dx) * SS),
+                       color, alpha)
+
+    def circle(self, cx, cy, r, color, alpha=1.0):
+        self.ellipse(cx, cy, r, r, color, alpha)
+
+    def polygon(self, points, color, alpha=1.0):
+        # Scanline fill with edge intersections per row.
+        pts = [(x * SS, y * SS) for x, y in points]
+        ys = [p[1] for p in pts]
+        for yy in range(max(0, int(min(ys))), min(H, int(max(ys)) + 1)):
+            yc = yy + 0.5
+            nodes = []
+            for i in range(len(pts)):
+                x1, y1 = pts[i]
+                x2, y2 = pts[(i + 1) % len(pts)]
+                if (y1 <= yc < y2) or (y2 <= yc < y1):
+                    nodes.append(x1 + (yc - y1) * (x2 - x1) / (y2 - y1))
+            nodes.sort()
+            for i in range(0, len(nodes) - 1, 2):
+                self._span(yy, round(nodes[i]), round(nodes[i + 1]),
+                           color, alpha)
+
+    def line(self, x1, y1, x2, y2, width, color, alpha=1.0):
+        # Thick round-capped segment via distance-to-segment test.
+        r = width / 2.0
+        minx, maxx = min(x1, x2) - r, max(x1, x2) + r
+        miny, maxy = min(y1, y2) - r, max(y1, y2) + r
+        dx, dy = x2 - x1, y2 - y1
+        length2 = dx * dx + dy * dy or 1.0
+        for yy in range(round(miny * SS), round(maxy * SS)):
+            py = (yy + 0.5) / SS
+            row_lo = None
+            for xx in range(round(minx * SS), round(maxx * SS)):
+                px = (xx + 0.5) / SS
+                t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy)
+                                 / length2))
+                ddx = px - (x1 + t * dx)
+                ddy = py - (y1 + t * dy)
+                inside = ddx * ddx + ddy * ddy <= r * r
+                if inside and row_lo is None:
+                    row_lo = xx
+                elif not inside and row_lo is not None:
+                    self._span(yy, row_lo, xx, color, alpha)
+                    row_lo = None
+            if row_lo is not None:
+                self._span(yy, row_lo, round(maxx * SS), color, alpha)
+
+    def polyline(self, points, width, color, alpha=1.0):
+        for i in range(len(points) - 1):
+            self.line(points[i][0], points[i][1],
+                      points[i + 1][0], points[i + 1][1],
+                      width, color, alpha)
+
+    def arc(self, cx, cy, rx, ry, start_deg, end_deg, width, color,
+            alpha=1.0):
+        steps = max(8, int(abs(end_deg - start_deg) / 4))
+        pts = []
+        for i in range(steps + 1):
+            a = math.radians(start_deg + (end_deg - start_deg) * i / steps)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.polyline(pts, width, color, alpha)
+
+    def rounded_rect(self, x, y, w, h, rad, color, alpha=1.0):
+        for yy in range(round(y * SS), round((y + h) * SS)):
+            py = (yy + 0.5) / SS
+            if py < y + rad:
+                dy = (y + rad) - py
+            elif py > y + h - rad:
+                dy = py - (y + h - rad)
+            else:
+                dy = 0.0
+            inset = rad - math.sqrt(max(0.0, rad * rad - dy * dy)) \
+                if dy else 0.0
+            self._span(yy, round((x + inset) * SS),
+                       round((x + w - inset) * SS), color, alpha)
+
+    def gradient_rows(self, y0, y1, top, bottom):
+        """Vertical gradient band, full width (sky / sea / sand base)."""
+        for y in range(y0, y1):
+            t = (y - y0) / max(1, (y1 - y0 - 1))
+            color = lerp(top, bottom, t)
+            for yy in range(y * SS, (y + 1) * SS):
+                self._span(yy, 0, W, color, 1.0)
 
 
-def rect(x, y, w, h, col, alpha=255):
-    x, y, w, h = x * S, y * S, w * S, h * S
-    for yy in range(int(y), int(y + h)):
-        span(yy, x, x + w - 1, col, alpha)
+# Palette: saturated summer colours so the white snowman pops.
+SKY_TOP = (38, 165, 245)
+SKY_LOW = (178, 235, 252)
+SEA_TOP = (0, 172, 193)
+SEA_LOW = (0, 131, 143)
+SAND_TOP = (255, 224, 150)
+SAND_LOW = (244, 190, 96)
+SUN = (255, 213, 56)
+SUN_EDGE = (255, 167, 38)
+SNOW = (255, 255, 255)
+SNOW_SHADE = (196, 226, 246)
+OUTLINE = (38, 64, 92)
+CARROT = (245, 124, 22)
+CARROT_DARK = (214, 92, 8)
+TWIG = (94, 58, 32)
+RED = (239, 71, 71)
+TEAL = (0, 166, 166)
+PINK = (255, 128, 171)
+CHEEK = (255, 160, 170)
+CREAM = (255, 248, 225)
+CONE = (222, 160, 84)
+CONE_DARK = (178, 118, 52)
+CRAB = (238, 83, 60)
+CRAB_DARK = (196, 52, 36)
+WATER_DROP = (79, 195, 247)
 
 
-def ellipse(cx, cy, rx, ry, col, alpha=255):
-    cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
-    y0, y1 = int(cy - ry), int(cy + ry)
-    for yy in range(y0, y1 + 1):
-        t = (yy - cy) / ry if ry else 0
-        if abs(t) > 1:
-            continue
-        dx = rx * math.sqrt(max(0.0, 1 - t * t))
-        span(yy, cx - dx, cx + dx, col, alpha)
-
-
-def circle(cx, cy, r, col, alpha=255):
-    ellipse(cx, cy, r, r, col, alpha)
-
-
-def poly(pts, col, alpha=255):
-    p = [(x * S, y * S) for x, y in pts]
-    ys = [q[1] for q in p]
-    for yy in range(int(min(ys)), int(max(ys)) + 1):
-        xs = []
-        for i in range(len(p)):
-            x1, y1 = p[i]; x2, y2 = p[(i + 1) % len(p)]
-            if (y1 <= yy < y2) or (y2 <= yy < y1):
-                xs.append(x1 + (yy - y1) * (x2 - x1) / (y2 - y1))
-        xs.sort()
-        for i in range(0, len(xs) - 1, 2):
-            span(yy, xs[i], xs[i + 1], col, alpha)
-
-
-def line(x1, y1, x2, y2, w, col, alpha=255):
-    d = math.hypot(x2 - x1, y2 - y1)
-    steps = max(2, int(d * S / max(1.0, w * S * 0.35)))
-    for i in range(steps + 1):
-        t = i / steps
-        circle(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, w / 2, col, alpha)
-
-
-def curve(pts, w, col, alpha=255):
-    if len(pts) == 3:
-        p0, p1, p2 = pts
-        f = lambda t: ((1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0],
-                       (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1])
-    else:
-        p0, p1, p2, p3 = pts
-        f = lambda t: ((1 - t) ** 3 * p0[0] + 3 * (1 - t) ** 2 * t * p1[0] + 3 * (1 - t) * t * t * p2[0] + t ** 3 * p3[0],
-                       (1 - t) ** 3 * p0[1] + 3 * (1 - t) ** 2 * t * p1[1] + 3 * (1 - t) * t * t * p2[1] + t ** 3 * p3[1])
-    prev = f(0)
-    for i in range(1, 61):
-        cur = f(i / 60)
-        line(prev[0], prev[1], cur[0], cur[1], w, col, alpha)
-        prev = cur
-
-
-def rrect(x, y, w, h, r, col, alpha=255):
-    rect(x + r, y, w - 2 * r, h, col, alpha)
-    rect(x, y + r, w, h - 2 * r, col, alpha)
-    for cx, cy in ((x + r, y + r), (x + w - r, y + r), (x + r, y + h - r), (x + w - r, y + h - r)):
-        circle(cx, cy, r, col, alpha)
-
-
-def outlined_ellipse(cx, cy, rx, ry, col, ow=5):
-    ellipse(cx, cy, rx + ow, ry + ow, INK)
-    ellipse(cx, cy, rx, ry, col)
-
-
-def drop(x, y, s, col=(90, 190, 245)):
-    poly([(x, y - s * 1.7), (x - s * 0.72, y + s * 0.25), (x + s * 0.72, y + s * 0.25)], col)
-    circle(x, y + s * 0.25, s * 0.78, col)
-    circle(x - s * 0.28, y + s * 0.1, s * 0.22, WHITE, 220)
-
-
-def cone(x, y, s, scoop, scoop2=None, tilt=0):
-    """Ice cream cone, scoop centre at (x,y), s = scoop radius."""
-    dx = tilt
-    poly([(x - s * 0.78 + dx * 0.2, y + s * 0.45), (x + s * 0.78 + dx * 0.2, y + s * 0.45),
-          (x + dx, y + s * 2.9)], INK)
-    poly([(x - s * 0.68 + dx * 0.2, y + s * 0.52), (x + s * 0.68 + dx * 0.2, y + s * 0.52),
-          (x + dx, y + s * 2.72)], (222, 158, 82))
-    for t in (0.25, 0.5, 0.75):
-        yy = y + s * (0.45 + 2.45 * t)
-        hw = s * 0.66 * (1 - t)
-        line(x - hw + dx * (0.2 + 0.8 * t), yy, x + hw + dx * (0.2 + 0.8 * t), yy, 3, (178, 112, 52), 160)
-    line(x - s * 0.42, y + s * 0.62, x + dx * 0.9, y + s * 2.45, 3, (178, 112, 52), 130)
-    line(x + s * 0.42, y + s * 0.62, x + dx * 1.1, y + s * 2.45, 3, (178, 112, 52), 130)
-    ellipse(x + dx * 0.2, y + s * 0.48, s * 0.82, s * 0.2, (240, 180, 100))
-    if scoop2:
-        circle(x, y - s * 0.85, s * 0.72, INK)
-        circle(x, y - s * 0.85, s * 0.72 - 4, scoop2)
-        circle(x - s * 0.25, y - s * 1.1, s * 0.2, WHITE, 140)
-    circle(x, y, s + 4, INK)
-    circle(x, y, s, scoop)
-    for a in range(0, 360, 45):
-        circle(x + s * 0.82 * math.cos(math.radians(a + 20)),
-               y + s * 0.82 * math.sin(math.radians(a + 20)), s * 0.3, scoop)
-    circle(x - s * 0.35, y - s * 0.4, s * 0.24, WHITE, 150)
-    ellipse(x + s * 0.55, y + s * 0.95, s * 0.16, s * 0.5, scoop)
-    circle(x + s * 0.55, y + s * 1.45, s * 0.17, scoop)
-
-
-def cloud(x, y, s, alpha=255):
-    for dx, dy, r in ((0, 0, 42), (-45, 8, 32), (45, 8, 34), (-18, -16, 30), (22, -14, 28)):
-        circle(x + dx * s, y + dy * s, r * s, WHITE, alpha)
-    ellipse(x, y + 16 * s, 78 * s, 20 * s, WHITE, alpha)
-
-
-def draw():
-    # ---- sky ----
-    for yy in range(0, 470):
-        t = yy / 470
-        rect(0, yy, 1024, 1, lerp((38, 150, 225), (178, 231, 250), t ** 1.15))
-    # sun glow + rays (top right, the villain)
-    sx, sy = 862, 138
-    for r, a in ((215, 36), (175, 52), (140, 70)):
-        circle(sx, sy, r, (255, 224, 110), a)
+def draw_background(c):
+    c.gradient_rows(0, 430, SKY_TOP, SKY_LOW)
+    # Sun with chunky rays, top right: the villain of the piece.
+    sx, sy = 858, 148
     for i in range(12):
         a = math.radians(i * 30 + 8)
-        line(sx + 108 * math.cos(a), sy + 108 * math.sin(a),
-             sx + 152 * math.cos(a), sy + 152 * math.sin(a), 17, (255, 190, 45), 235)
-    circle(sx, sy, 96, INK)
-    circle(sx, sy, 90, (255, 205, 55))
-    circle(sx - 26, sy - 30, 34, (255, 228, 130))
-    # smug sun face behind shades
-    rrect(sx - 66, sy - 34, 56, 40, 16, INK)
-    rrect(sx + 12, sy - 34, 56, 40, 16, INK)
-    line(sx - 12, sy - 22, sx + 14, sy - 22, 9, INK)
-    line(sx - 58, sy - 26, sx - 34, sy - 8, 7, WHITE, 200)
-    line(sx + 20, sy - 26, sx + 44, sy - 8, 7, WHITE, 200)
-    curve([(sx - 30, sy + 34), (sx + 6, sy + 58), (sx + 44, sy + 26)], 8, (176, 105, 20))
-    circle(sx - 58, sy + 26, 13, (255, 160, 90), 190)
-    circle(sx + 62, sy + 26, 13, (255, 160, 90), 190)
-
-    cloud(150, 105, 1.0)
-    cloud(455, 72, 0.72, 235)
-    cloud(660, 205, 0.55, 200)
-    for bx, by, bs in ((250, 205, 15), (310, 235, 11), (585, 150, 12)):
-        curve([(bx - bs, by), (bx - bs * 0.3, by - bs * 0.7), (bx, by)], 4, INK, 180)
-        curve([(bx, by), (bx + bs * 0.3, by - bs * 0.7), (bx + bs, by)], 4, INK, 180)
-
-    # ---- sea ----
-    for yy in range(400, 585):
-        t = (yy - 400) / 185
-        rect(0, yy, 1024, 1, lerp((22, 165, 190), (64, 205, 205), t))
-    for i in range(46):
-        gx = 790 + ((i * 67) % 190) - 60
-        gy = 420 + (i * 37) % 145
-        line(gx, gy, gx + 16 + (i * 13) % 34, gy, 5, (255, 240, 170), 170)
-    for i in range(30):
-        gx = (i * 173) % 980 + 15
-        gy = 425 + (i * 53) % 140
-        line(gx, gy, gx + 24 + (i % 4) * 8, gy, 4, WHITE, 130)
-    # little sailboat, far left
-    poly([(92, 470), (92, 408), (140, 470)], WHITE)
-    poly([(84, 470), (84, 424), (50, 470)], (255, 225, 225))
-    poly([(42, 476), (150, 476), (128, 500), (62, 500)], RED)
-    line(88, 402, 88, 478, 5, BROWN_D)
-
-    # ---- sand ----
-    for yy in range(560, 1024):
-        t = (yy - 560) / 464
-        rect(0, yy, 1024, 1, lerp((253, 228, 168), (246, 196, 118), t))
-    for x in range(0, 1024, 4):
-        yy = 566 + 13 * math.sin(x / 95.0) + 6 * math.sin(x / 37.0)
-        circle(x, yy, 15, WHITE, 235)
-        circle(x, yy + 17, 11, WHITE, 150)
-    for i in range(240):
-        circle((i * 389 + 71) % 1010 + 6, 610 + (i * 211) % 400, 2.4, (222, 170, 100), 150)
-    for fx, fy in ((150, 900), (196, 936), (140, 968), (880, 930), (925, 966)):
-        ellipse(fx, fy, 11, 17, (226, 176, 105), 170)
-
-    # background beach umbrella, far left
-    line(118, 700, 96, 548, 8, BROWN_D)
-    for i in range(6):
-        a1 = math.radians(180 + i * 30); a2 = math.radians(180 + (i + 1) * 30)
-        poly([(96, 544),
-              (96 + 118 * math.cos(a1), 552 + 62 * math.sin(a1)),
-              (96 + 118 * math.cos(a2), 552 + 62 * math.sin(a2))],
-             RED if i % 2 == 0 else WHITE)
-    circle(96, 500, 9, RED_D)
-    poly([(28, 742), (168, 722), (196, 782), (48, 806)], TEAL)
-    poly([(48, 756), (182, 736), (192, 756), (58, 778)], WHITE)
-    circle(210, 760, 34, INK)
-    circle(210, 760, 30, WHITE)
-    poly([(210, 730), (238, 748), (226, 786), (210, 760)], RED)
-    poly([(210, 730), (184, 750), (194, 788), (210, 760)], YELLOW)
-    circle(210, 760, 9, TEAL)
-
-    ellipse(430, 918, 270, 42, (196, 140, 78), 120)
-    ellipse(812, 918, 185, 34, (196, 140, 78), 120)
-
-    # ================= ICE CREAM CART (right) =================
-    line(688, 640, 688, 430, 10, TEAL_D)
-    line(940, 640, 940, 430, 10, TEAL_D)
-    rrect(664, 622, 300, 238, 26, INK)
-    rrect(670, 628, 288, 226, 22, CREAM)
-    for i in range(6):
-        if i % 2 == 0:
-            rect(692 + i * 44, 700, 24, 140, (255, 205, 205))
-    rrect(664, 622, 300, 34, 16, TEAL)
-    rrect(670, 626, 288, 24, 12, (46, 196, 200))
-    # glass case with tubs
-    rrect(690, 520, 248, 112, 18, INK)
-    rrect(696, 526, 236, 100, 14, (205, 242, 250))
-    for i, c in enumerate([(255, 130, 160), (150, 225, 170), (255, 205, 90), (170, 160, 245)]):
-        tx = 726 + i * 58
-        ellipse(tx, 578, 27, 20, INK)
-        ellipse(tx, 576, 24, 17, c)
-        circle(tx - 8, 568, 7, WHITE, 170)
-        poly([(tx - 25, 582), (tx + 25, 582), (tx + 19, 620), (tx - 19, 620)], (240, 248, 252))
-    line(712, 540, 770, 612, 10, WHITE, 120)
-    line(800, 540, 842, 600, 8, WHITE, 100)
-    # striped scalloped awning
-    for i in range(7):
-        x0 = 648 + i * 47
-        col = RED if i % 2 == 0 else WHITE
-        poly([(x0, 468), (x0 + 47, 468), (x0 + 38, 402), (x0 + 9, 402)], col)
-        circle(x0 + 23, 470, 23, col)
-    ellipse(812, 402, 168, 16, RED_D)
-    ellipse(812, 398, 168, 14, RED)
-    circle(812, 378, 13, INK)
-    circle(812, 378, 10, YELLOW)
-    # cone sign on cart front (no text, just a proud cone)
-    circle(814, 756, 62, INK)
-    circle(814, 756, 56, WHITE)
-    cone(814, 730, 30, PINK, (150, 225, 170))
-    for i, c in enumerate(((255, 205, 90), (170, 160, 245))):
-        cone(700 + i * 6, 492 - i * 4, 17, c)
-    # wheel + leg + handle
-    circle(742, 884, 44, INK)
-    circle(742, 884, 34, (90, 100, 112))
-    circle(742, 884, 13, (210, 220, 228))
-    for a in range(0, 360, 60):
-        line(742, 884, 742 + 30 * math.cos(math.radians(a)),
-             884 + 30 * math.sin(math.radians(a)), 6, (210, 220, 228))
-    line(912, 856, 928, 916, 12, TEAL_D)
-    line(664, 700, 612, 736, 11, TEAL_D)
-    circle(610, 738, 11, BROWN)
-
-    # ================= SNOWMAN =================
-    ellipse(428, 912, 252, 52, INK)
-    ellipse(428, 908, 246, 48, (150, 216, 248))
-    ellipse(400, 900, 180, 34, (196, 238, 255))
-    ellipse(330, 892, 66, 13, WHITE, 200)
-    ellipse(545, 922, 52, 10, WHITE, 170)
-    for px, py, pr in ((238, 896, 17), (622, 884, 14), (578, 936, 11), (272, 934, 10)):
-        circle(px, py, pr + 4, INK)
-        circle(px, py, pr, WHITE)
-        circle(px - pr * 0.3, py - pr * 0.3, pr * 0.3, SNOW_SH)
-
-    # stick arm behind body, waving bravely (left)
-    line(318, 640, 196, 520, 17, BROWN_D)
-    line(196, 520, 158, 462, 12, BROWN_D)
-    line(196, 520, 238, 452, 12, BROWN_D)
-    line(196, 520, 196, 448, 11, BROWN_D)
-    circle(196, 520, 10, BROWN_D)
-
-    # body: sagging, melting blob (outline pass, then fill pass)
-    body = [(428, 700, 196, 205), (428, 812, 222, 118), (330, 760, 105, 130), (528, 760, 105, 130)]
-    for cx, cy, rx, ry in body:
-        ellipse(cx, cy, rx + 6, ry + 6, INK)
-    for cx, cy, rx, ry in body:
-        ellipse(cx, cy, rx, ry, WHITE)
-    ellipse(486, 786, 168, 150, SNOW_SH, 200)
-    ellipse(452, 762, 172, 156, WHITE)
-    # melt drips down the body sides
-    for dx, dy, ln in ((252, 700, 120), (606, 690, 96), (300, 800, 70)):
-        ellipse(dx, dy + ln / 2, 17, ln / 2 + 8, INK)
-        ellipse(dx, dy + ln / 2, 12, ln / 2 + 3, (225, 245, 255))
-        circle(dx, dy + ln + 8, 13, (225, 245, 255))
-    # apron: he is on the job
-    poly([(352, 612), (508, 612), (548, 846), (312, 846)], INK)
-    poly([(360, 618), (500, 618), (538, 838), (322, 838)], (255, 248, 232))
-    for i in range(5):
-        x0 = 348 + i * 38
-        poly([(x0, 618), (x0 + 19, 618), (x0 + 8, 838), (x0 - 12, 838)], (255, 214, 214), 200)
-    line(360, 618, 500, 618, 7, RED)
-    rrect(452, 748, 74, 62, 10, INK)
-    rrect(457, 753, 64, 52, 8, TEAL)
-    cone(489, 738, 17, (150, 225, 170))
-    # bow tie at the neck
-    poly([(428, 578), (378, 552), (378, 606)], RED)
-    poly([(428, 578), (478, 552), (478, 606)], RED)
-    poly([(428, 578), (386, 560), (386, 598)], RED_D)
-    poly([(428, 578), (470, 560), (470, 598)], RED_D)
-    circle(428, 578, 17, INK)
-    circle(428, 578, 13, RED_D)
-    for by in (668, 724):
-        circle(326, by, 13, INK)
-        circle(322, by - 4, 4, WHITE, 200)
-
-    # right stick arm offering a cone to the customer, fingers gripping it
-    line(560, 650, 664, 592, 17, BROWN_D)
-    cone(682, 492, 40, PINK, (255, 205, 90), tilt=6)
-    line(664, 592, 694, 556, 11, BROWN_D)
-    line(664, 592, 706, 596, 11, BROWN_D)
-    line(664, 592, 688, 620, 11, BROWN_D)
-
-    # ---- head ----
-    for hx in (300, 352, 508, 556):
-        curve([(hx, 300), (hx - 16, 252), (hx + 14, 210), (hx, 164)], 7, (255, 150, 60), 170)
-    outlined_ellipse(428, 428, 138, 130, WHITE, 6)
-    ellipse(478, 478, 96, 82, SNOW_SH, 190)
-    ellipse(446, 452, 104, 94, WHITE)
-    ellipse(300, 500, 16, 52, INK)
-    ellipse(300, 500, 11, 47, (225, 245, 255))
-    circle(300, 556, 14, (225, 245, 255))
-    ellipse(470, 556, 12, 34, (225, 245, 255))
-    circle(470, 594, 11, (225, 245, 255))
-    # vendor paper cap, tilted and already soggy
-    poly([(330, 348), (522, 322), (498, 262), (362, 282)], INK)
-    poly([(338, 342), (514, 317), (492, 270), (368, 288)], WHITE)
-    for i in range(4):
-        x0 = 372 + i * 36
-        poly([(x0, 284 - i * 4), (x0 + 18, 282 - i * 4),
-              (x0 + 26, 332 - i * 5), (x0 + 8, 334 - i * 5)], RED, 230)
-    line(330, 348, 522, 322, 10, RED_D)
-    ellipse(524, 330, 20, 30, (225, 245, 255))
-    circle(524, 366, 12, (225, 245, 255))
-
-    # face: brave grin, eyes glancing up at the sun
-    curve([(348, 402), (378, 382), (408, 398)], 9, INK)
-    curve([(452, 394), (482, 374), (512, 390)], 9, INK)
-    for ex, ey in ((380, 432), (482, 424)):
-        ellipse(ex, ey, 21, 26, INK)
-        ellipse(ex, ey, 16, 21, WHITE)
-        circle(ex + 6, ey - 7, 10, INK)
-        circle(ex + 9, ey - 11, 3.6, WHITE)
-    ellipse(338, 492, 30, 19, (255, 130, 130), 205)
-    ellipse(528, 480, 30, 19, (255, 130, 130), 205)
-    # drooping carrot nose, wilting in the heat: fat base, sagging tip
-    poly([(416, 444), (452, 496), (584, 552)], INK)
-    poly([(424, 452), (448, 490), (570, 544)], ORANGE)
-    ellipse(432, 470, 13, 24, (255, 158, 64))
-    line(472, 484, 480, 506, 6, (196, 92, 22))
-    line(512, 504, 518, 522, 6, (196, 92, 22))
-    drop(578, 572, 11, (255, 170, 80))
-    # big brave open grin, pretending all is fine
-    curve([(348, 500), (392, 548), (438, 552)], 10, INK)
-    ellipse(442, 536, 46, 34, INK)
-    ellipse(442, 534, 40, 28, (140, 52, 58))
-    ellipse(442, 552, 26, 13, (255, 130, 150))
-    rrect(410, 510, 64, 20, 8, WHITE)
-    for tx in (426, 442, 458):
-        line(tx, 512, tx, 528, 3.5, (190, 205, 215))
-    # sweat drops flying off
-    drop(272, 392, 15)
-    drop(238, 452, 12)
-    drop(592, 392, 14)
-    drop(618, 462, 11)
-    drop(330, 300, 11)
-
-    # ================= CUSTOMERS =================
-    # crab, front left, holding a coin up hopefully
-    ellipse(150, 902, 92, 24, (196, 140, 78), 120)
-    for lx, ly, a in ((84, 884, -1), (76, 910, -1), (216, 884, 1), (224, 910, 1)):
-        curve([(150 + a * 52, ly - 12), (lx + a * 6, ly - 26), (lx, ly + 8)], 11, RED_D)
-    outlined_ellipse(150, 876, 64, 44, (244, 96, 72), 5)
-    ellipse(150, 892, 44, 26, (255, 150, 110))
-    curve([(202, 852), (248, 812), (262, 772)], 15, RED_D)
-    circle(268, 752, 30, INK); circle(268, 752, 25, (244, 96, 72))
-    poly([(268, 752), (300, 716), (306, 758)], (244, 96, 72))
-    circle(292, 716, 21, INK); circle(292, 716, 17, YELLOW)
-    circle(292, 716, 10, (255, 228, 130))
-    curve([(98, 852), (58, 824), (48, 792)], 15, RED_D)
-    circle(46, 774, 25, INK); circle(46, 774, 20, (244, 96, 72))
-    poly([(46, 774), (22, 744), (16, 782)], (244, 96, 72))
-    line(128, 840, 118, 800, 8, RED_D)
-    line(172, 840, 182, 800, 8, RED_D)
-    for ex, ey in ((118, 792), (184, 792)):
-        circle(ex, ey, 17, INK); circle(ex, ey, 13, WHITE)
-        circle(ex + 5, ey - 5, 6.5, INK); circle(ex + 7, ey - 8, 2.4, WHITE)
-    curve([(132, 884), (150, 896), (170, 884)], 6, INK)
-    ellipse(112, 876, 13, 8, (255, 130, 130), 200)
-    ellipse(190, 876, 13, 8, (255, 130, 130), 200)
-
-    # seagull, front right, already enjoying a cone
-    ellipse(884, 946, 86, 20, (196, 140, 78), 120)
-    line(866, 918, 862, 950, 7, ORANGE)
-    line(900, 918, 904, 950, 7, ORANGE)
-    line(848, 952, 876, 952, 7, ORANGE)
-    line(890, 952, 918, 952, 7, ORANGE)
-    outlined_ellipse(884, 866, 66, 56, WHITE, 5)
-    ellipse(902, 880, 44, 36, (205, 222, 235))
-    ellipse(884, 872, 50, 42, WHITE)
-    curve([(902, 838), (952, 868), (916, 912)], 26, (170, 195, 215))
-    circle(838, 798, 40, INK)
-    circle(838, 798, 35, WHITE)
-    poly([(806, 800), (748, 818), (806, 828)], INK)
-    poly([(806, 804), (760, 818), (806, 824)], ORANGE)
-    circle(828, 790, 8, INK)
-    circle(831, 787, 2.8, WHITE)
-    ellipse(856, 816, 14, 9, (255, 150, 150), 190)
-    cone(806, 884, 20, (170, 160, 245))
-
-    # starfish + shells in the foreground sand
-    cx, cy = 392, 972
-    pts = []
-    for i in range(10):
-        a = math.radians(-90 + i * 36)
-        r = 34 if i % 2 == 0 else 15
-        pts.append((cx + r * math.cos(a), cy + r * math.sin(a) * 0.82))
-    poly(pts, INK)
-    poly([(cx + (x - cx) * 0.86, cy + (y - cy) * 0.86) for x, y in pts], (255, 150, 80))
-    for dx, dy in ((0, 0), (-14, 6), (14, 6), (0, -16)):
-        circle(cx + dx, cy + dy, 3.4, (255, 220, 180))
-    for shx, shy, c in ((648, 966, (255, 200, 215)), (96, 640, (255, 230, 200)), (700, 646, (255, 200, 215))):
-        ellipse(shx, shy, 20, 14, INK)
-        ellipse(shx, shy - 2, 16, 11, c)
-        line(shx - 10, shy + 6, shx, shy - 10, 3, (210, 150, 160))
-        line(shx + 10, shy + 6, shx, shy - 10, 3, (210, 150, 160))
+        c.line(sx + 96 * math.cos(a), sy + 96 * math.sin(a),
+               sx + 140 * math.cos(a), sy + 140 * math.sin(a),
+               17, SUN_EDGE)
+    c.circle(sx, sy, 92, SUN_EDGE)
+    c.circle(sx, sy, 80, SUN)
+    c.circle(sx - 28, sy - 22, 11, OUTLINE)   # smug sun face
+    c.circle(sx + 30, sy - 22, 11, OUTLINE)
+    c.arc(sx, sy + 6, 36, 26, 15, 165, 9, OUTLINE)
+    c.ellipse(sx - 48, sy + 14, 15, 9, (255, 170, 60))
+    c.ellipse(sx + 50, sy + 14, 15, 9, (255, 170, 60))
+    # Two soft clouds.
+    for cx, cy, s in ((180, 120, 1.0), (560, 82, 0.7)):
+        for dx, dy, r in ((-58, 12, 40), (0, -12, 54), (58, 12, 42),
+                          (0, 18, 48)):
+            c.circle(cx + dx * s, cy + dy * s, r * s, (255, 255, 255), 0.92)
+    # Sea with a wavy top edge, then foam scallops.
+    sea_pts = [(x, 418 + 10 * math.sin(x / 90.0)) for x in range(0, 1025, 32)]
+    c.polygon(sea_pts + [(1024, 640), (0, 640)], SEA_TOP)
+    c.gradient_rows(500, 640, SEA_TOP, SEA_LOW)
+    for x in range(30, 1024, 86):            # foam arcs on the water
+        c.arc(x, 478 + 14 * math.sin(x / 70.0), 30, 11, 180, 360, 7,
+              (224, 250, 252), 0.85)
+    for x in range(70, 1024, 120):
+        c.arc(x, 548 + 12 * math.cos(x / 80.0), 38, 12, 180, 360, 7,
+              (190, 242, 248), 0.7)
+    # Sand with a wavy shoreline and a foam lip where sea meets sand.
+    sand_pts = [(x, 612 + 16 * math.sin(x / 130.0 + 1.2))
+                for x in range(0, 1025, 32)]
+    c.polygon(sand_pts + [(1024, 1024), (0, 1024)], SAND_TOP)
+    c.gradient_rows(720, 1024, SAND_TOP, SAND_LOW)
+    foam_pts = [(x, 606 + 16 * math.sin(x / 130.0 + 1.2))
+                for x in range(0, 1025, 32)]
+    c.polyline(foam_pts, 13, (255, 255, 255), 0.9)
+    # Seeded speckles so the sand is not a flat slab.
+    rng = random.Random(68)
+    for _ in range(260):
+        x = rng.uniform(8, 1016)
+        y = rng.uniform(660, 1012)
+        c.ellipse(x, y, rng.uniform(2.5, 5.5), rng.uniform(1.5, 3),
+                  (222, 168, 92), 0.55)
+    # A seagull cruising top-left, unbothered by the heat.
+    gx, gy = 692, 262
+    c.ellipse(gx, gy, 44, 20, (255, 255, 255))
+    c.circle(gx + 40, gy - 12, 17, (255, 255, 255))
+    c.polygon([(gx + 54, gy - 16), (gx + 82, gy - 8), (gx + 54, gy - 2)],
+              CARROT)
+    c.circle(gx + 44, gy - 15, 3.5, OUTLINE)
+    c.arc(gx - 6, gy - 8, 52, 34, 195, 330, 13, (214, 232, 244))
+    c.line(gx - 40, gy + 2, gx - 70, gy - 8, 10, (214, 232, 244))
 
 
-def downsample():
-    out = bytearray(1024 * 1024 * 3)
-    for y in range(1024):
-        r0 = (2 * y) * W * 3
-        r1 = (2 * y + 1) * W * 3
-        o = y * 1024 * 3
-        for x in range(1024):
-            i0 = r0 + 6 * x
-            i1 = r1 + 6 * x
-            j = o + 3 * x
-            out[j] = (buf[i0] + buf[i0 + 3] + buf[i1] + buf[i1 + 3] + 2) >> 2
-            out[j + 1] = (buf[i0 + 1] + buf[i0 + 4] + buf[i1 + 1] + buf[i1 + 4] + 2) >> 2
-            out[j + 2] = (buf[i0 + 2] + buf[i0 + 5] + buf[i1 + 2] + buf[i1 + 5] + 2) >> 2
-    return out
+def draw_umbrella_and_cart(c):
+    # Striped beach umbrella shading the cart (and failing the snowman).
+    ux, uy = 268, 318
+    c.line(ux + 6, uy, ux + 30, 806, 13, (120, 82, 48))
+    # Canopy: alternating wedges fanned from the hub.
+    for i in range(8):
+        a0 = math.radians(180 + i * 22.5)
+        a1 = math.radians(180 + (i + 1) * 22.5)
+        pts = [(ux, uy)]
+        for k in range(7):
+            a = a0 + (a1 - a0) * k / 6
+            pts.append((ux + 296 * math.cos(a), uy + 168 * math.sin(a)))
+        c.polygon(pts, RED if i % 2 == 0 else CREAM)
+    # Scalloped rim + finial.
+    for i in range(8):
+        a = math.radians(180 + (i + 0.5) * 22.5)
+        c.circle(ux + 296 * math.cos(a), uy + 168 * math.sin(a), 17,
+                 RED if i % 2 == 0 else CREAM)
+    c.line(ux, uy - 4, ux, uy - 44, 10, (120, 82, 48))
+    c.circle(ux, uy - 52, 13, RED)
+    # Ice-cream cart: cooler box, lid, big wheel, handle.
+    c.ellipse(238, 892, 168, 26, (190, 130, 60), 0.45)     # ground shadow
+    c.rounded_rect(96, 664, 288, 176, 26, TEAL)
+    c.rounded_rect(96, 664, 288, 58, 26, (224, 250, 252))
+    c.rect(96, 700, 288, 10, (0, 128, 128))
+    c.rounded_rect(126, 744, 228, 66, 16, (0, 140, 140))
+    # Three display scoops on the lid, no lettering needed.
+    for cx, col in ((162, PINK), (240, (255, 241, 190)),
+                    (318, (129, 199, 132))):
+        c.polygon([(cx - 26, 668), (cx + 26, 668), (cx, 724)], CONE)
+        c.circle(cx, 648, 34, col)
+        c.circle(cx - 12, 636, 10, (255, 255, 255), 0.65)
+    c.circle(176, 856, 46, OUTLINE)                        # wheel
+    c.circle(176, 856, 30, (207, 216, 220))
+    c.circle(176, 856, 11, RED)
+    c.line(384, 712, 452, 668, 14, (120, 82, 48))          # push handle
+    c.line(452, 668, 452, 700, 14, (120, 82, 48))
+    c.line(330, 840, 330, 888, 13, OUTLINE)                # support leg
 
 
-def write_png(path, pixels):
-    raw = bytearray()
-    stride = 1024 * 3
-    for y in range(1024):
-        raw.append(0)
-        raw += pixels[y * stride:(y + 1) * stride]
 
-    def chunk(kind, data):
-        c = struct.pack(">I", len(data)) + kind + data
-        return c + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+def snowball(c, cx, cy, rx, ry):
+    """One snowball: dark outline, white body, blue crescent shading."""
+    c.ellipse(cx, cy, rx + 7, ry + 7, OUTLINE)
+    c.ellipse(cx, cy, rx, ry, SNOW_SHADE)
+    # White shifted up-left leaves shade showing bottom-right.
+    c.ellipse(cx - rx * 0.09, cy - ry * 0.10, rx * 0.94, ry * 0.94, SNOW)
+    c.ellipse(cx - rx * 0.38, cy - ry * 0.42, rx * 0.30, ry * 0.18,
+              (255, 255, 255), 0.9)
 
-    png = b"\x89PNG\r\n\x1a\n"
-    png += chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0))
-    png += chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-    png += chunk(b"IEND", b"")
-    with open(path, "wb") as f:
-        f.write(png)
+
+def drip(c, x, y, length, w=13):
+    """A melting drip: stem plus round blob at the end."""
+    c.line(x, y, x, y + length, w, WATER_DROP, 0.9)
+    c.circle(x, y + length + w * 0.4, w * 0.72, WATER_DROP, 0.9)
+    c.circle(x - w * 0.22, y + length, w * 0.22, (255, 255, 255), 0.9)
+
+
+def sweat_drop(c, x, y, s=1.0):
+    c.polygon([(x, y - 26 * s), (x - 15 * s, y + 8 * s),
+               (x + 15 * s, y + 8 * s)], WATER_DROP)
+    c.circle(x, y + 8 * s, 15 * s, WATER_DROP)
+    c.circle(x - 5 * s, y + 4 * s, 4.5 * s, (255, 255, 255), 0.9)
+
+
+def draw_snowman(c):
+    cx = 548
+    # The puddle he insists is not his: drawn first, he stands in it.
+    c.ellipse(cx, 934, 272, 54, (120, 200, 240), 0.85)
+    c.ellipse(cx - 40, 926, 196, 38, (165, 222, 250), 0.9)
+    c.arc(cx - 120, 930, 62, 14, 160, 340, 7, (255, 255, 255), 0.85)
+    c.arc(cx + 130, 942, 48, 11, 160, 340, 6, (255, 255, 255), 0.8)
+    # Stick arms behind the body. Left arm waves bravely overhead.
+    # Revision: hand moved right of the umbrella pole so the wave
+    # reads as an arm, not as part of the pole.
+    c.line(cx - 118, 586, cx - 208, 478, 17, TWIG)
+    c.line(cx - 208, 478, cx - 234, 382, 15, TWIG)
+    for dx, dy in ((-34, -52), (-4, -64), (28, -50)):      # twig fingers
+        c.line(cx - 234, 382, cx - 234 + dx, 382 + dy, 11, TWIG)
+    drip(c, cx - 208, 486, 34, 11)                          # arm is melting
+    # Right arm reaches out, offering a cone to the crab customer.
+    c.line(cx + 118, 600, cx + 252, 548, 17, TWIG)
+    for dx, dy in ((30, -26), (40, 2), (28, 28)):
+        c.line(cx + 252, 548, cx + 252 + dx, 548 + dy, 11, TWIG)
+    # Body: base, torso, head.
+    snowball(c, cx, 792, 196, 152)
+    snowball(c, cx, 592, 152, 142)
+    snowball(c, cx, 392, 128, 120)
+    # Vendor apron on the torso with a pocket: he dressed for the job.
+    c.polygon([(cx - 88, 512), (cx + 88, 512), (cx + 112, 706),
+               (cx - 112, 706)], (178, 235, 242))
+    c.polygon([(cx - 88, 512), (cx + 88, 512), (cx + 96, 566),
+               (cx - 96, 566)], TEAL)
+    c.rounded_rect(cx - 44, 616, 88, 62, 12, (140, 214, 230))
+    c.circle(cx - 52, 540, 10, RED)                         # apron buttons
+    c.circle(cx + 52, 540, 10, RED)
+    # (No coal button here: in the first render it sat under the grin
+    # like a goatee blob and muddied the face.)
+    # Straw boater, tilting as the head softens underneath it.
+    c.ellipse(cx - 6, 292, 138, 30, (240, 198, 110))
+    c.ellipse(cx - 6, 292, 138, 30, (240, 198, 110))
+    c.polygon([(cx - 82, 292), (cx - 70, 226), (cx + 58, 218),
+               (cx + 70, 292)], (247, 214, 132))
+    c.polygon([(cx - 78, 292), (cx - 74, 262), (cx + 64, 256),
+               (cx + 68, 292)], RED)
+    c.ellipse(cx - 6, 224, 64, 14, (247, 214, 132))
+    # Face: raised brave brows, wide eyes, huge grin, rosy cheeks.
+    c.arc(cx - 52, 352, 34, 20, 200, 330, 10, OUTLINE)
+    c.arc(cx + 54, 352, 34, 20, 210, 340, 10, OUTLINE)
+    c.circle(cx - 50, 378, 15, OUTLINE)
+    c.circle(cx + 52, 378, 15, OUTLINE)
+    c.circle(cx - 55, 372, 5, (255, 255, 255))
+    c.circle(cx + 47, 372, 5, (255, 255, 255))
+    c.ellipse(cx - 88, 436, 26, 16, CHEEK, 0.85)
+    c.ellipse(cx + 92, 436, 26, 16, CHEEK, 0.85)
+    # Drooping carrot nose: heat is winning this one part.
+    # Revision: much chunkier than the first render's thin dart, with
+    # a sagging tip, so the droop reads even at thumbnail size.
+    # A triangle, not a quad: with this much droop a quad's edges
+    # cross and pinch the middle of the carrot to a thread.
+    c.polygon([(cx - 2, 388), (cx + 140, 454), (cx + 12, 440)], CARROT)
+    c.line(cx + 8, 400, cx + 96, 438, 7, (255, 170, 80))   # highlight
+    c.line(cx + 42, 408, cx + 54, 438, 6, CARROT_DARK)
+    c.line(cx + 80, 426, cx + 88, 446, 6, CARROT_DARK)
+    drip(c, cx + 136, 456, 26, 10)                          # nose drip
+    # Grin under the nose, teeth gritted with optimism.
+    c.arc(cx + 6, 428, 62, 48, 18, 150, 11, OUTLINE)
+    c.line(cx - 34, 466, cx + 48, 466, 7, OUTLINE, 0.55)
+    # Sweat flying off, heat squiggles, chin and belly drips.
+    sweat_drop(c, cx - 158, 330, 1.05)
+    sweat_drop(c, cx + 164, 306, 0.85)
+    sweat_drop(c, cx - 140, 428, 0.75)
+    # Revision: heat squiggles beside the hat read as antennae in the
+    # first render, so they are gone; sweat drops carry the heat joke.
+    drip(c, cx - 30, 500, 40, 13)
+    drip(c, cx + 148, 700, 52, 14)
+    drip(c, cx - 176, 800, 44, 13)
+    # The cone he is serving: two scoops, already dripping pink.
+    hx, hy = cx + 262, 540
+    c.polygon([(hx - 34, hy), (hx + 34, hy), (hx, hy + 104)], CONE)
+    for i in range(-2, 3):                                  # waffle lines
+        c.line(hx + i * 13 - 8, hy + 8, hx + i * 5, hy + 74, 4, CONE_DARK)
+        c.line(hx + i * 13 + 8, hy + 8, hx + i * 5, hy + 74, 4, CONE_DARK)
+    c.circle(hx, hy - 34, 42, (255, 241, 190))
+    c.circle(hx, hy - 88, 38, PINK)
+    c.circle(hx - 14, hy - 100, 11, (255, 255, 255), 0.7)
+    c.circle(hx + 30, hy - 52, 13, PINK)                    # scoop drips
+    c.line(hx + 34, hy - 46, hx + 34, hy - 6, 13, PINK)
+    c.circle(hx - 32, hy - 44, 11, PINK)
+
+
+def draw_crab(c, cx, cy, s, flip=1):
+    """A small crab customer, claw up, ready to order."""
+    c.ellipse(cx, cy + 44 * s, 74 * s, 14 * s, (190, 130, 60), 0.45)
+    for side in (-1, 1):                                    # legs
+        for i in range(3):
+            c.line(cx + side * 52 * s, cy + (6 + i * 12) * s,
+                   cx + side * (92 + i * 8) * s, cy + (30 + i * 10) * s,
+                   9 * s, CRAB_DARK)
+    c.ellipse(cx, cy, 66 * s, 44 * s, CRAB_DARK)
+    c.ellipse(cx, cy - 5 * s, 60 * s, 40 * s, CRAB)
+    c.ellipse(cx - 18 * s, cy - 20 * s, 26 * s, 13 * s,
+              (255, 150, 120), 0.8)
+    # Raised claw on the side facing the snowman, other claw down.
+    up_x = cx - flip * 78 * s
+    c.line(cx - flip * 48 * s, cy - 8 * s, up_x, cy - 58 * s, 15 * s, CRAB)
+    c.circle(up_x, cy - 74 * s, 27 * s, CRAB)
+    c.polygon([(up_x - 4 * s, cy - 92 * s), (up_x - flip * 34 * s,
+               cy - 116 * s), (up_x + flip * 16 * s, cy - 96 * s)], CRAB)
+    dn_x = cx + flip * 80 * s
+    c.line(cx + flip * 48 * s, cy, dn_x, cy + 26 * s, 15 * s, CRAB)
+    c.circle(dn_x, cy + 34 * s, 24 * s, CRAB)
+    c.polygon([(dn_x, cy + 16 * s), (dn_x + flip * 34 * s, cy + 2 * s),
+               (dn_x + flip * 18 * s, cy + 30 * s)], CRAB)
+    for side in (-1, 1):                                    # eye stalks
+        c.line(cx + side * 20 * s, cy - 36 * s, cx + side * 24 * s,
+               cy - 66 * s, 8 * s, CRAB_DARK)
+        c.circle(cx + side * 24 * s, cy - 72 * s, 13 * s, (255, 255, 255))
+        c.circle(cx + side * 24 * s - flip * 4 * s, cy - 74 * s, 6 * s,
+                 OUTLINE)
+    c.arc(cx, cy + 2 * s, 24 * s, 16 * s, 20, 160, 6 * s, CRAB_DARK)
+
+
+def draw_props(c):
+    # Main crab customer reaching for the cone; a smaller one queues.
+    draw_crab(c, 862, 872, 1.0, flip=1)
+    draw_crab(c, 150, 948, 0.62, flip=-1)
+    # Beach ball and bucket in the foreground corners.
+    bx, by = 936, 712
+    c.ellipse(bx, by + 52, 58, 13, (190, 130, 60), 0.45)
+    c.circle(bx, by, 54, (255, 255, 255))
+    c.polygon([(bx, by - 54), (bx + 50, by + 22), (bx + 6, by + 54)], RED)
+    c.polygon([(bx, by - 54), (bx - 50, by + 22), (bx - 6, by + 54)], TEAL)
+    c.circle(bx, by - 50, 12, SUN)
+    c.polygon([(330, 928), (398, 928), (386, 996), (342, 996)], PINK)
+    c.rect(324, 916, 80, 16, RED)
+    c.line(398, 940, 448, 906, 11, TEAL)                     # spade
+    c.ellipse(458, 900, 20, 14, TEAL)
+
+
+
+def downsample(buf):
+    """Box-average the 2x buffer down to SIZE x SIZE RGB rows."""
+    rows = []
+    stride = W * 3
+    for y in range(SIZE):
+        row = bytearray(SIZE * 3)
+        top = (2 * y) * stride
+        bot = top + stride
+        for x in range(SIZE):
+            i = top + x * 6
+            j = bot + x * 6
+            o = x * 3
+            row[o] = (buf[i] + buf[i + 3] + buf[j] + buf[j + 3]) >> 2
+            row[o + 1] = (buf[i + 1] + buf[i + 4] + buf[j + 1]
+                          + buf[j + 4]) >> 2
+            row[o + 2] = (buf[i + 2] + buf[i + 5] + buf[j + 2]
+                          + buf[j + 5]) >> 2
+        rows.append(bytes(row))
+    return rows
+
+
+def png_bytes(rows):
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    raw = b"".join(b"\x00" + row for row in rows)   # filter 0 per row
+    ihdr = struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 9))
+            + chunk(b"IEND", b""))
 
 
 def main():
-    draw()
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out_dir, exist_ok=True)
-    write_png(os.path.join(out_dir, "entry.png"), downsample())
+    c = Canvas()
+    draw_background(c)
+    draw_umbrella_and_cart(c)
+    draw_snowman(c)
+    draw_props(c)
+    data = png_bytes(downsample(c.buf))
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "entry.png"), "wb") as f:
+        f.write(data)
+    if os.path.isdir("/output") and os.access("/output", os.W_OK):
+        with open("/output/entry.png", "wb") as f:
+            f.write(data)
+    print("wrote entry.png", SIZE, "x", SIZE, len(data), "bytes")
 
 
 if __name__ == "__main__":
